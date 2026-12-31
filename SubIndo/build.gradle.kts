@@ -1,8 +1,8 @@
 // Use an integer for version numbers
-version = 5
+version = 6
 
 cloudstream {
-    description = "Provider film & series Sub Indo: Layarkaca21, CGVINDO, BioskopKeren, iQ.com, Dutamovie21, Indomax21, Pusatfilm21"
+    description = "Provider film & series Sub Indo: Layarkaca21, CGVINDO, BioskopKeren, Dutamovie21, Pusatfilm21"
     authors = listOf("alfamanz")
 
     /**

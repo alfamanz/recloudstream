@@ -117,9 +117,23 @@ class KotakajaibExtractor : ExtractorApi() {
         val token = kp.attr("data-token")
         if (share.isBlank()) return
 
+        val listed = LinkedHashSet<String>()
+        kp.attr("data-first").takeIf { it.isNotBlank() }?.let { listed.add(it) }
+        kp.select("button[data-p]").forEach { listed.add(it.attr("data-p")) }
+
+        // The embed's `data-first` is not always the provider that actually has a
+        // stream (vikingfile/gdriveplayer often lead nowhere) and every source call
+        // counts against the origin's 30 req/min per-IP budget. Try hydrax first and
+        // stop as soon as one provider produced a link.
         val providers = LinkedHashSet<String>()
-        kp.attr("data-first").takeIf { it.isNotBlank() }?.let { providers.add(it) }
-        kp.select("button[data-p]").forEach { providers.add(it.attr("data-p")) }
+        listed.filter { it.startsWith("hydrax") }.forEach { providers.add(it) }
+        listed.filterNot { it.startsWith("hydrax") }.forEach { providers.add(it) }
+
+        var produced = 0
+        val counter: (ExtractorLink) -> Unit = { link ->
+            produced++
+            callback(link)
+        }
 
         for (provider in providers) {
             if (provider.startsWith("streamtape")) continue
@@ -154,7 +168,8 @@ class KotakajaibExtractor : ExtractorApi() {
             if (body == null) continue
             val target = runCatching { JSONObject(body).optString("u") }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
             val resolved = if (target.startsWith("//")) "https:$target" else target
-            resolveEmbed(resolved, referer ?: url, subtitleCallback, callback)
+            resolveEmbed(resolved, referer ?: url, subtitleCallback, counter)
+            if (produced > 0) break
         }
     }
 }
