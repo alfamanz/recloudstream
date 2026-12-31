@@ -19,5 +19,5 @@ cloudstream {
     requiresResources = true
     language = "id"
 
-    iconUrl = "https://raw.githubusercontent.com/alfamanz/recloudstream/master/SubIndo/icon.png"
+    iconUrl = "https://raw.githubusercontent.com/alfamanz/recloudstream/main/SubIndo/icon.png"
 }
