@@ -6,9 +6,13 @@ import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.loadExtractor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 private val ABYSS_HEADERS = mapOf(
     "User-Agent" to UA,
@@ -298,5 +302,116 @@ class VidhideOrgExtractor : ExtractorApi() {
         Regex("""https?://[^"']+?\.m3u8[^"']*""").find(html)?.value?.let { direct ->
             emitLink(name, name, direct, referer ?: mainUrl, Qualities.P720.value, baseHeaders, callback = callback)
         }
+    }
+}
+
+/**
+ * vidhigh-stream.com / vidhigh-embed.com / vidhigh-player.com, plus the redirect fronts
+ * (ryderjet.com, imaxstreams.com, morencius.com) used by Indomax21 player 2.
+ *
+ * `c` = AES-128-CBC(slug) with key/iv derived from the hostname; the tracking endpoint
+ * answers 204 with the payload hex in the `x-tracking` header.
+ */
+class VidhighExtractor : ExtractorApi() {
+    override val name = "Vidhigh"
+    override val mainUrl = "https://vidhigh-stream.com"
+    override val requiresReferer = true
+
+    private val keyChars = listOf("𝕊", "𝔼", "𝕮", "𝚁", "𝔼", "𝚃", "𝓚", "𝓔", "𝓨", "𝟙", "𝟚", "𝟛")
+    private val saltChars = listOf("🔐", "🗝️", "🔑", "🚪", "🛡️", "⚡")
+    private val hosts = listOf("vidhigh-stream.com", "vidhigh-embed.com", "vidhigh-player.com")
+
+    private fun keyHex(): String {
+        val base = keyChars.joinToString("") { it.codePointAt(0).toString(16) }
+        val day = (System.currentTimeMillis() / 86_400_000L).toString(16)
+        return (base + day).take(32).padEnd(32, '0')
+    }
+
+    private fun ivHex(host: String): String {
+        val base = saltChars.joinToString("") { it.codePointAt(0).toString(16) }
+        val hostHex = host.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
+        return (base + hostHex).take(32).padEnd(32, '0')
+    }
+
+    private fun aesCbc(encrypt: Boolean, hexKey: String, hexIv: String, input: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        val key = SecretKeySpec(hexToBytes(hexKey), "AES")
+        val iv = IvParameterSpec(hexToBytes(hexIv))
+        cipher.init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, key, iv)
+        return cipher.doFinal(input)
+    }
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        var finalUrl = url
+        val pageHost = runCatching { java.net.URL(url).host.lowercase() }.getOrNull() ?: return
+        if (hosts.none { pageHost.endsWith(it) }) {
+            // Redirect front: follow to the real player page.
+            val res = try {
+                app.get(url, headers = baseHeaders + mapOf("Referer" to (referer ?: url)), allowRedirects = true)
+            } catch (_: Throwable) {
+                return
+            }
+            finalUrl = res.url
+        }
+
+        val parsed = runCatching { java.net.URL(finalUrl) }.getOrNull() ?: return
+        val host = parsed.host.lowercase()
+        if (hosts.none { host.endsWith(it) }) {
+            loadExtractor(finalUrl, referer, subtitleCallback, callback)
+            return
+        }
+        val slug = parsed.path.trim('/').substringAfterLast('/')
+        if (slug.isBlank()) return
+
+        val key = keyHex()
+        val iv = ivHex(host)
+        val c = try {
+            aesCbc(true, key, iv, slug.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            return
+        }
+
+        val origin = "https://$host"
+        val res = try {
+            app.get(
+                "$origin/api/stream/tracking?c=$c&transport=body",
+                headers = baseHeaders + mapOf(
+                    "Referer" to "$origin/",
+                    "Accept" to "application/json, text/plain, */*",
+                ),
+            )
+        } catch (_: Throwable) {
+            return
+        }
+
+        val trackingHex = res.headers["x-tracking"]?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                if (res.code == 200) JSONObject(res.text).optString("tracking") else null
+            }.getOrNull()
+            ?: return
+
+        val plain = try {
+            String(aesCbc(false, key, iv, hexToBytes(trackingHex)), Charsets.UTF_8)
+        } catch (_: Throwable) {
+            return
+        }
+        val stream = runCatching { JSONObject(plain).optJSONObject("stream") }.getOrNull() ?: return
+        val hls = stream.optString("hls").takeIf { it.startsWith("http") } ?: return
+
+        emitLink(
+            source = name,
+            name = name,
+            url = hls,
+            referer = "$origin/",
+            quality = Qualities.P1080.value,
+            headers = baseHeaders + mapOf("Referer" to "$origin/", "Origin" to origin),
+            type = ExtractorLinkType.M3U8,
+            callback = callback,
+        )
     }
 }

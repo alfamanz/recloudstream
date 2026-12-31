@@ -172,7 +172,9 @@ open class MuviproProvider(
             }
         }
 
-        return newMovieLoadResponse(rawTitle, url, TvType.Movie, iframe ?: url) {
+        // Hand the page URL to loadLinks so every server tab (`?player=N`) gets tried,
+        // not just the first iframe on the page.
+        return newMovieLoadResponse(rawTitle, url, TvType.Movie, url) {
             this.posterUrl = poster
             this.plot = synopsis
             this.year = year
