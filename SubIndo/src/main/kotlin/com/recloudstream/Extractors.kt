@@ -19,6 +19,20 @@ private val ABYSS_HEADERS = mapOf(
 private fun jsonPost(url: String, body: String, headers: Map<String, String>): String =
     """{"text":${JSONObject.quote(body)}}"""
 
+/**
+ * Temporary probe: surface *why* an extractor gave up as a fake link, so the
+ * failure shows up in the player list instead of "video tidak ditemukan".
+ */
+private suspend fun diagnose(stage: String, callback: (ExtractorLink) -> Unit) {
+    emitLink(
+        source = "DIAG",
+        name = "DIAG $stage",
+        url = "https://example.com/$stage",
+        referer = "https://example.com/",
+        callback = callback,
+    )
+}
+
 /** putarin.biz / putarin.xyz — `window.__PX` + AES-256-GCM key from `/api/pk`. */
 class PutarinExtractor : ExtractorApi() {
     override val name = "Putarin"
@@ -31,35 +45,66 @@ class PutarinExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ) {
-        val doc = app.get(url, headers = baseHeaders).document
+        val page = try {
+            app.get(url, headers = baseHeaders)
+        } catch (e: Throwable) {
+            diagnose("page/${e.javaClass.simpleName}", callback)
+            return
+        }
+        if (page.code != 200) {
+            diagnose("page" + page.code.toString(), callback)
+            return
+        }
+        val doc = page.document
         val scripts = doc.select("script").joinToString("\n") { it.data() }
-        val pxRaw = jsonObjectAfter(scripts, "window.__PX") ?: return
-        val px = JSONObject(pxRaw)
+        val pxRaw = jsonObjectAfter(scripts, "window.__PX") ?: run {
+            diagnose("no-px", callback)
+            return
+        }
+        val px = runCatching { JSONObject(pxRaw) }.getOrNull() ?: run {
+            diagnose("bad-px", callback)
+            return
+        }
         val n = px.optString("n")
         val payload = px.optString("d")
-        if (n.isBlank() || payload.isBlank()) return
+        if (n.isBlank() || payload.isBlank()) {
+            diagnose("px-empty", callback)
+            return
+        }
 
         val origin = "https://putarin.biz"
-        val keyRes = app.get(
-            "$origin/api/pk?n=$n",
-            headers = baseHeaders + mapOf("Referer" to url, "Origin" to origin),
-        ).text.trim()
+        val keyRes = try {
+            app.get(
+                "$origin/api/pk?n=$n",
+                headers = baseHeaders + mapOf("Referer" to url, "Origin" to origin),
+            ).text.trim()
+        } catch (e: Throwable) {
+            diagnose("pk/${e.javaClass.simpleName}", callback)
+            return
+        }
         // The endpoint answers a bare hex key; some deployments wrap it in {"key": "..."}.
         val keyHex = if (keyRes.startsWith("{")) {
             runCatching { JSONObject(keyRes).optString("key") }.getOrDefault("")
         } else {
             keyRes.trim('"', '\n', '\r', ' ')
         }
-        if (keyHex.length < 32) return
+        if (keyHex.length < 32) {
+            diagnose("key-${keyHex.length}-${keyRes.take(12)}", callback)
+            return
+        }
 
         val plain = try {
             String(aesGcmDecrypt(keyHex, base64ToBytes(payload)), Charsets.UTF_8)
         } catch (_: Throwable) {
+            diagnose("decrypt", callback)
             return
         }
         val meta = JSONObject(plain)
         val file = meta.optString("file")
-        if (file.isBlank()) return
+        if (file.isBlank()) {
+            diagnose("no-file", callback)
+            return
+        }
 
         val streamUrl = if (file.startsWith("http")) file else origin + file
         val quality = when (meta.optString("type").lowercase()) {
