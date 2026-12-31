@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -42,9 +43,14 @@ class PutarinExtractor : ExtractorApi() {
         val keyRes = app.get(
             "$origin/api/pk?n=$n",
             headers = baseHeaders + mapOf("Referer" to url, "Origin" to origin),
-        ).text
-        val keyHex = JSONObject(keyRes).optString("key")
-        if (keyHex.isBlank()) return
+        ).text.trim()
+        // The endpoint answers a bare hex key; some deployments wrap it in {"key": "..."}.
+        val keyHex = if (keyRes.startsWith("{")) {
+            runCatching { JSONObject(keyRes).optString("key") }.getOrDefault("")
+        } else {
+            keyRes.trim('"', '\n', '\r', ' ')
+        }
+        if (keyHex.length < 32) return
 
         val plain = try {
             String(aesGcmDecrypt(keyHex, base64ToBytes(payload)), Charsets.UTF_8)
@@ -56,8 +62,12 @@ class PutarinExtractor : ExtractorApi() {
         if (file.isBlank()) return
 
         val streamUrl = if (file.startsWith("http")) file else origin + file
-        val quality = qualityFrom(meta.optString("type"))
+        val quality = when (meta.optString("type").lowercase()) {
+            "hls" -> Qualities.P720.value
+            else -> qualityFrom(meta.optString("type"))
+        }
 
+        val isHls = meta.optString("type").equals("hls", true) || streamUrl.contains("/api/hls")
         emitLink(
             source = name,
             name = name,
@@ -65,6 +75,7 @@ class PutarinExtractor : ExtractorApi() {
             referer = "$origin/",
             quality = quality,
             headers = baseHeaders + mapOf("Referer" to "$origin/", "Origin" to origin),
+            type = if (isHls) ExtractorLinkType.M3U8 else null,
             callback = callback,
         )
         val poster = meta.optString("image")
@@ -99,13 +110,25 @@ class KotakajaibExtractor : ExtractorApi() {
         for (provider in providers) {
             if (provider.startsWith("streamtape")) continue
             val api = "$mainUrl/embed/$share/source/$provider?t=$token"
-            val body = try {
-                val res = app.get(api, headers = baseHeaders + mapOf("Referer" to url, "X-Requested-With" to "XMLHttpRequest"))
-                if (res.code == 429) continue
-                res.text
-            } catch (_: Throwable) {
-                continue
+            // The origin rate-limits bursts with 429 + Retry-After; retry a few times
+            // with a growing backoff before giving up on this provider.
+            var body: String? = null
+            for (attempt in 0 until 3) {
+                val res = try {
+                    app.get(api, headers = baseHeaders + mapOf("Referer" to url, "X-Requested-With" to "XMLHttpRequest"))
+                } catch (_: Throwable) {
+                    null
+                } ?: break
+                if (res.code == 429) {
+                    val wait = res.headers["Retry-After"]?.toLongOrNull()?.times(1000)?.coerceAtMost(4000)
+                        ?: (1200L * (attempt + 1))
+                    runCatching { Thread.sleep(wait) }
+                    continue
+                }
+                body = res.text
+                break
             }
+            if (body == null) continue
             val target = runCatching { JSONObject(body).optString("u") }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
             val resolved = if (target.startsWith("//")) "https:$target" else target
             resolveEmbed(resolved, referer ?: url, subtitleCallback, callback)
@@ -175,6 +198,70 @@ class SuperplayerExtractor : AbyssPlayerExtractor(
     name = "Superplayer",
     mainUrl = "https://superplayer.my.id",
 )
+
+/**
+ * embedpyrox.xyz — server player yang dipakai Indomax21.
+ *
+ * At the time of writing the whole origin answers 521 (Cloudflare, origin down)
+ * for every path and protocol, so the page layout could not be inspected. This
+ * extractor therefore scrapes the player config in the usual shapes (JWPlayer
+ * `file:`, `sources: [...]`, bare `.m3u8`) and falls back to a nested iframe.
+ * When the host comes back it will resolve without further changes; if the
+ * shape turns out to differ, only the patterns here need updating.
+ */
+class EmbedpyroxExtractor : ExtractorApi() {
+    override val name = "Embedpyrox"
+    override val mainUrl = "https://embedpyrox.xyz"
+    override val requiresReferer = true
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val html = try {
+            app.get(url, headers = baseHeaders + mapOf("Referer" to (referer ?: mainUrl))).text
+        } catch (_: Throwable) {
+            return
+        }
+
+        val candidates = LinkedHashSet<String>()
+        // JWPlayer style: file: "..." / sources: [{file: "..."}]
+        Regex("""(?i)\bfile\s*[:=]\s*["']([^"']+)["']""").findAll(html).forEach {
+            candidates.add(it.groupValues[1])
+        }
+        Regex("""(?i)["'](?:src|url)["']\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(html).forEach {
+            candidates.add(it.groupValues[1])
+        }
+        Regex("""https?://[^"'\\\s]+\.m3u8[^"'\\\s]*""").findAll(html).forEach {
+            candidates.add(it.value)
+        }
+
+        for (raw in candidates) {
+            val stream = if (raw.startsWith("//")) "https:$raw" else absUrl(raw, url) ?: continue
+            if (!stream.startsWith("http")) continue
+            if (!stream.contains(".m3u8") && !raw.startsWith("http")) continue
+            emitLink(
+                source = name,
+                name = name,
+                url = stream,
+                referer = "$mainUrl/",
+                quality = Qualities.P720.value,
+                headers = baseHeaders + mapOf("Referer" to "$mainUrl/", "Origin" to mainUrl),
+                type = if (stream.contains(".m3u8")) ExtractorLinkType.M3U8 else null,
+                callback = callback,
+            )
+        }
+        if (candidates.isNotEmpty()) return
+
+        // Nested player still pointing somewhere else.
+        val nested = Regex("""(?i)<iframe[^>]+src=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
+        if (nested != null) {
+            absUrl(nested, url)?.let { resolveEmbed(it, url, subtitleCallback, callback, 1) }
+        }
+    }
+}
 
 /**
  * vidhide.org — the `/embed/<id>` page exposes a config endpoint through
