@@ -1,5 +1,5 @@
 // Use an integer for version numbers
-version = 2
+version = 3
 
 cloudstream {
     description = "Provider film & series Sub Indo: Layarkaca21, CGVINDO, BioskopKeren, iQ.com, Dutamovie21, Indomax21, Pusatfilm21"
