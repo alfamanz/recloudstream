@@ -20,7 +20,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 /**
- * Shared implementation for WordPress "muvipro" themes: Dutamovie21 and Indomax21.
+ * Shared implementation for the WordPress "muvipro" theme (Dutamovie21).
  * Listing: `article.item-infinite` / `article.item`, detail: `.gmr-server-wrap iframe`
  * (abyssplayer) and `.gmr-listseries a` episode links under `/eps/`.
  */
@@ -199,16 +199,5 @@ class Dutamovie21Provider : MuviproProvider(
         "/tv/" to "Series",
         "/genre/action/" to "Action",
         "/genre/horor/" to "Horror",
-    ),
-)
-
-class Indomax21Provider : MuviproProvider(
-    name = "Indomax21",
-    mainUrl = "https://akses19.indomax21.xyz",
-    homePaths = listOf(
-        "/" to "Terbaru",
-        "/category/film/" to "Film",
-        "/category/series/" to "Series",
-        "/category/action/" to "Action",
     ),
 )

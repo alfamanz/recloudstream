@@ -82,7 +82,23 @@ class Pusatfilm21Provider : MainAPI() {
 
     private fun parseListing(doc: Document, base: String): List<SearchResponse> {
         val seen = LinkedHashMap<String, SearchResponse>()
-        doc.select(".card-grid > a").forEach { el ->
+        val cards = doc.select(".card-grid > a")
+        if (cards.isNotEmpty()) {
+            cards.forEach { el ->
+                val item = parseCard(el, base) ?: return@forEach
+                seen.putIfAbsent(item.url, item)
+            }
+            return seen.values.toList()
+        }
+        // Home `/` renders hero carousels instead of `.card-grid`; cards link straight to
+        // `/movie/<slug>` or `/series/<slug>`. Skip the wide logo anchors of the hero banner.
+        val simpleLink = Regex("^/(movie|series)/[^/]+$")
+        doc.select("a[href]").forEach { el ->
+            val raw = el.attr("href")
+            val path = (if (raw.startsWith("http")) raw.removePrefix(mainUrl) else raw).substringBefore('?')
+            if (!simpleLink.matches(path)) return@forEach
+            val img = el.selectFirst("img") ?: return@forEach
+            if (img.attr("width") == "440" || img.className().contains("h-20")) return@forEach
             val item = parseCard(el, base) ?: return@forEach
             seen.putIfAbsent(item.url, item)
         }
@@ -169,16 +185,31 @@ class Pusatfilm21Provider : MainAPI() {
         return found
     }
 
+    /** First meaningful JSON-LD object (skip BreadcrumbList and other metadata blocks). */
+    private fun pickJsonLd(doc: Document): JSONObject? {
+        val wanted = setOf("Movie", "TVSeries", "TVEpisode")
+        for (script in doc.select("script[type=application/ld+json]")) {
+            val raw = script.data()
+            val candidates = ArrayList<JSONObject>()
+            runCatching { JSONObject(raw) }.getOrNull()?.let { candidates.add(it) }
+            runCatching { JSONArray(raw) }.getOrNull()?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { candidates.add(it) }
+            }
+            val hit = candidates.firstOrNull { it.optString("@type") in wanted }
+            if (hit != null) return hit
+        }
+        return null
+    }
+
     override suspend fun load(url: String): LoadResponse {
         val doc = fetch(url)
         val html = doc.outerHtml()
 
-        val jsonLd = doc.select("script[type=application/ld+json]").firstOrNull()?.data()
-        val ld = jsonLd?.let { runCatching { JSONObject(it) }.getOrNull() ?: runCatching { JSONArray(it).optJSONObject(0) }.getOrNull() }
+        val ld = pickJsonLd(doc)
 
         val rawTitle = ld?.optString("name")?.takeIf { it.isNotBlank() }
+            ?: cleanText(doc.selectFirst("meta[property=og:title]")?.attr("content")).takeIf { it.isNotBlank() }
             ?: cleanText(doc.selectFirst("h1")?.text())
-            ?: cleanText(doc.selectFirst("meta[property=og:title]")?.attr("content"))
         val title = stripBoilerplate(rawTitle)
         val poster = absUrl(
             doc.selectFirst("meta[property=og:image]")?.attr("content") ?: ld?.optString("image"),

@@ -11,9 +11,7 @@ class SubIndoPlugin : Plugin() {
         registerMainAPI(CgvindoProvider())
         registerMainAPI(BioskopkerenProvider())
         registerMainAPI(Dutamovie21Provider())
-        registerMainAPI(Indomax21Provider())
         registerMainAPI(Pusatfilm21Provider())
-        registerMainAPI(IqcomProvider())
 
         registerExtractorAPI(PutarinExtractor())
         registerExtractorAPI(KotakajaibExtractor())

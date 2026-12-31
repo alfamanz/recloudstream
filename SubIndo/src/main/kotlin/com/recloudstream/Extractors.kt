@@ -124,19 +124,28 @@ class KotakajaibExtractor : ExtractorApi() {
         for (provider in providers) {
             if (provider.startsWith("streamtape")) continue
             val api = "$mainUrl/embed/$share/source/$provider?t=$token"
-            // The origin rate-limits bursts with 429 + Retry-After; retry a few times
-            // with a growing backoff before giving up on this provider.
+            // The origin rate-limits bursts with 429 (30 req/min, shared IP). Respect
+            // X-RateLimit-Reset / Retry-After and add jitter; retry up to 6 times.
             var body: String? = null
-            for (attempt in 0 until 3) {
+            for (attempt in 0 until 6) {
                 val res = try {
                     app.get(api, headers = baseHeaders + mapOf("Referer" to url, "X-Requested-With" to "XMLHttpRequest"))
                 } catch (_: Throwable) {
                     null
                 } ?: break
                 if (res.code == 429) {
-                    val wait = res.headers["Retry-After"]?.toLongOrNull()?.times(1000)?.coerceAtMost(4000)
-                        ?: (1200L * (attempt + 1))
-                    runCatching { Thread.sleep(wait) }
+                    val now = System.currentTimeMillis()
+                    val resetMs = res.headers["x-ratelimit-reset"]?.toLongOrNull()?.let { v ->
+                        if (v > 10_000_000_000L) v else v * 1000
+                    }
+                    val retryMs = res.headers["retry-after"]?.toLongOrNull()?.times(1000)
+                    val wait = when {
+                        resetMs != null && resetMs > now -> resetMs - now + 300
+                        retryMs != null -> retryMs + 300
+                        else -> 1500L * (attempt + 1)
+                    }
+                    val jitter = (200..600).random().toLong()
+                    runCatching { Thread.sleep(wait.coerceIn(500, 6000) + jitter) }
                     continue
                 }
                 body = res.text
@@ -150,7 +159,7 @@ class KotakajaibExtractor : ExtractorApi() {
     }
 }
 
-/** player.abyssplayer.com and superplayer.my.id — `const datas` → enc-dec.app decode. */
+/** player.abyssplayer.com and superplayer.my.id — `const datas` → local decrypt, enc-dec.app fallback. */
 open class AbyssPlayerExtractor(
     override val name: String = "AbyssPlayer",
     override val mainUrl: String = "https://player.abyssplayer.com",
@@ -163,12 +172,42 @@ open class AbyssPlayerExtractor(
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ) {
-        val html = try {
-            app.get(url, headers = ABYSS_HEADERS).text
-        } catch (_: Throwable) {
+        // The superplayer/abyss origin intermittently answers a 204 "Service Unavailable"
+        // interstitial or hangs; retry a couple of times before giving up.
+        var fetched: String? = null
+        for (attempt in 0 until 3) {
+            fetched = try {
+                app.get(url, headers = ABYSS_HEADERS).text
+            } catch (_: Throwable) {
+                null
+            }
+            if (fetched != null && (fetched.contains("const datas") || !fetched.contains("Service Unavailable", true))) break
+            if (attempt < 2) runCatching { Thread.sleep(2500L * (attempt + 1)) }
+        }
+        val html = fetched ?: return
+        val datas = Regex("""const\s+datas\s*=\s*"([^"]*)"""").find(html)?.groupValues?.getOrNull(1) ?: return
+
+        // Decrypt the page payload locally first (same scheme as abyssplayer.stream.js).
+        // enc-dec.app stays as a fallback when the payload fails to parse.
+        val directLinks = AbyssCrypto.parseDatas(datas)
+            ?.let { parsed -> runCatching { AbyssCrypto.links(parsed) }.getOrNull() }
+            .orEmpty()
+        if (directLinks.isNotEmpty()) {
+            for (link in directLinks) {
+                val label = if (link.codec.isBlank()) link.label else "${link.label} ${link.codec}"
+                emitLink(
+                    source = name,
+                    name = "$name $label".trim(),
+                    url = link.url,
+                    referer = "$mainUrl/",
+                    quality = qualityFrom(link.label),
+                    headers = baseHeaders,
+                    callback = callback,
+                )
+            }
             return
         }
-        val datas = Regex("""const\s+datas\s*=\s*"([^"]*)"""").find(html)?.groupValues?.getOrNull(1) ?: return
+
         val body = jsonPost("https://enc-dec.app/api/dec-abyss", datas, ABYSS_HEADERS)
 
         val response = try {
@@ -188,18 +227,19 @@ open class AbyssPlayerExtractor(
             if (!item.optBoolean("status", false)) continue
             val streamUrl = item.optString("url")
             if (streamUrl.isBlank()) continue
-            val quality = when (item.optString("size")) {
-                "1080" -> Qualities.P1080.value
-                "720" -> Qualities.P720.value
-                "480" -> Qualities.P480.value
-                "360" -> Qualities.P360.value
+            val label = item.optString("type").ifBlank { item.optString("size") }
+            val quality = when {
+                label.contains("1080", true) -> Qualities.P1080.value
+                label.contains("720", true) -> Qualities.P720.value
+                label.contains("480", true) -> Qualities.P480.value
+                label.contains("360", true) -> Qualities.P360.value
                 else -> Qualities.Unknown.value
             }
             emitLink(
                 source = name,
-                name = "$name ${item.optString("size")}".trim(),
+                name = "$name $label".trim(),
                 url = streamUrl,
-                referer = "https://abyssplayer.com/",
+                referer = "$mainUrl/",
                 quality = quality,
                 headers = baseHeaders,
                 callback = callback,
@@ -214,75 +254,146 @@ class SuperplayerExtractor : AbyssPlayerExtractor(
 )
 
 /**
- * embedpyrox.xyz — server player yang dipakai Indomax21.
- *
- * At the time of writing the whole origin answers 521 (Cloudflare, origin down)
- * for every path and protocol, so the page layout could not be inspected. This
- * extractor therefore scrapes the player config in the usual shapes (JWPlayer
- * `file:`, `sources: [...]`, bare `.m3u8`) and falls back to a nested iframe.
- * When the host comes back it will resolve without further changes; if the
- * shape turns out to differ, only the patterns here need updating.
+ * vidhide.org — the embed page ships an emoji-obfuscated inline script (jjencode +
+ * Dean Edwards packer) carrying `window.kaken/qsx/__ts/__nc/__sg`. The config and
+ * source endpoints answer base64: plain JSON or salt || AES-256-CBC with a
+ * PBKDF2-HMAC-SHA256 key. Upstream currently answers `Not found` for every id.
  */
-class EmbedpyroxExtractor : ExtractorApi() {
-    override val name = "Embedpyrox"
-    override val mainUrl = "https://embedpyrox.xyz"
-    override val requiresReferer = true
+private object VidhideCrypto {
+    private const val STATIC = "V8xK2mP9qR4wT6yA3bN7cJ5dF1gH0eL"
 
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ) {
-        val html = try {
-            app.get(url, headers = baseHeaders + mapOf("Referer" to (referer ?: mainUrl))).text
-        } catch (_: Throwable) {
-            return
-        }
+    private val VAL = mapOf(
+        "(ﾟΘﾟ)" to "1",
+        "(ﾟｰﾟ)" to "4",
+        "((ﾟｰﾟ) + (ﾟΘﾟ))" to "5",
+        "((o^_^o) +(o^_^o))" to "6",
+        "((o^_^o) - (ﾟΘﾟ))" to "2",
+        "((ﾟｰﾟ) + (o^_^o))" to "7",
+        "(o^_^o)" to "3",
+        "(c^_^o)" to "0",
+    )
 
-        val candidates = LinkedHashSet<String>()
-        // JWPlayer style: file: "..." / sources: [{file: "..."}]
-        Regex("""(?i)\bfile\s*[:=]\s*["']([^"']+)["']""").findAll(html).forEach {
-            candidates.add(it.groupValues[1])
+    private fun termsIn(chunk: String): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < chunk.length) {
+            if (chunk[i] == '(') {
+                var depth = 0
+                var j = i
+                while (j < chunk.length) {
+                    if (chunk[j] == '(') depth++
+                    else if (chunk[j] == ')') {
+                        depth--
+                        if (depth == 0) break
+                    }
+                    j++
+                }
+                out.add(chunk.substring(i, minOf(j + 1, chunk.length)))
+                i = j + 1
+            } else i++
         }
-        Regex("""(?i)["'](?:src|url)["']\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(html).forEach {
-            candidates.add(it.groupValues[1])
-        }
-        Regex("""https?://[^"'\\\s]+\.m3u8[^"'\\\s]*""").findAll(html).forEach {
-            candidates.add(it.value)
-        }
-
-        for (raw in candidates) {
-            val stream = if (raw.startsWith("//")) "https:$raw" else absUrl(raw, url) ?: continue
-            if (!stream.startsWith("http")) continue
-            if (!stream.contains(".m3u8") && !raw.startsWith("http")) continue
-            emitLink(
-                source = name,
-                name = name,
-                url = stream,
-                referer = "$mainUrl/",
-                quality = Qualities.P720.value,
-                headers = baseHeaders + mapOf("Referer" to "$mainUrl/", "Origin" to mainUrl),
-                type = if (stream.contains(".m3u8")) ExtractorLinkType.M3U8 else null,
-                callback = callback,
-            )
-        }
-        if (candidates.isNotEmpty()) return
-
-        // Nested player still pointing somewhere else.
-        val nested = Regex("""(?i)<iframe[^>]+src=["']([^"']+)["']""").find(html)?.groupValues?.getOrNull(1)
-        if (nested != null) {
-            absUrl(nested, url)?.let { resolveEmbed(it, url, subtitleCallback, callback, 1) }
-        }
+        return out
     }
+
+    private fun decodeN(n: Int, a: Int): String {
+        val base = if (n < a) "" else decodeN(n / a, a)
+        val r = n % a
+        val ch = if (r > 35) (r + 29).toChar() else "0123456789abcdefghijklmnopqrstuvwxyz"[r]
+        return base + ch
+    }
+
+    /** jjencode emoji decode + Dean Edwards unpack; returns plain JS. */
+    fun decodeScript(script: String): String {
+        val start = script.indexOf("( (ﾟДﾟ) ['_'] (ﾟεﾟ+")
+        if (start < 0) return ""
+        val region = script.substring(start)
+        val out = StringBuilder()
+        for (chunk in region.split("(ﾟДﾟ)[ﾟεﾟ]")) {
+            val terms = termsIn(chunk)
+            if (terms.isEmpty() || terms.any { it !in VAL }) continue
+            val oct = terms.joinToString("") { VAL[it] ?: "" }
+            val code = oct.toIntOrNull(8) ?: continue
+            if (code > 0) out.append(code.toChar())
+        }
+        val payload = out.toString()
+        val m = Regex(
+            "\\}\\('([^']*)',(\\d+),(\\d+),'([^']*)'\\.split\\('\\|'\\)",
+            RegexOption.DOT_MATCHES_ALL,
+        ).find(payload) ?: return payload
+        var p = m.groupValues[1]
+        val a = m.groupValues[2].toIntOrNull() ?: return payload
+        val c = m.groupValues[3].toIntOrNull() ?: return payload
+        val k = m.groupValues[4].split('|')
+        for (i in c - 1 downTo 0) {
+            if (i < k.size && k[i].isNotEmpty()) {
+                p = Regex("\\b" + Regex.escape(decodeN(i, a)) + "\\b")
+                    .replace(p, Regex.escapeReplacement(k[i]))
+            }
+        }
+        return p
+    }
+
+    private fun pbkdf2(password: ByteArray, salt: ByteArray, iterations: Int, dkLen: Int): ByteArray {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(password, "HmacSHA256"))
+        val out = ByteArray(dkLen)
+        var offset = 0
+        var block = 1
+        while (offset < dkLen) {
+            mac.reset()
+            mac.update(salt)
+            mac.update(
+                byteArrayOf(
+                    (block ushr 24).toByte(),
+                    (block ushr 16).toByte(),
+                    (block ushr 8).toByte(),
+                    block.toByte(),
+                ),
+            )
+            var u = mac.doFinal()
+            val t = u.copyOf()
+            for (i in 1 until iterations) {
+                mac.reset()
+                mac.update(u)
+                u = mac.doFinal()
+                for (j in t.indices) t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+            }
+            val take = minOf(t.size, dkLen - offset)
+            System.arraycopy(t, 0, out, offset, take)
+            offset += take
+            block++
+        }
+        return out
+    }
+
+    private fun b64(text: String): ByteArray {
+        var s = text.trim()
+        val pad = (4 - s.length % 4) % 4
+        if (pad > 0) s += "=".repeat(pad)
+        return runCatching { android.util.Base64.decode(s, android.util.Base64.DEFAULT) }
+            .getOrDefault(ByteArray(0))
+    }
+
+    /** API body: plain JSON stays as-is, otherwise salt || AES-256-CBC ciphertext. */
+    fun decryptBody(body: String, ts: String, nc: String): String? {
+        val raw = b64(body)
+        if (raw.isEmpty()) return null
+        if (raw[0] == '{'.code.toByte()) return String(raw, Charsets.UTF_8)
+        if (raw.size <= 16) return null
+        val salt = raw.copyOfRange(0, 16)
+        val ct = raw.copyOfRange(16, raw.size)
+        val km = pbkdf2((STATIC + ts + nc).toByteArray(Charsets.UTF_8), salt, 10000, 48)
+        val key = SecretKeySpec(km.copyOfRange(0, 32), "AES")
+        val iv = IvParameterSpec(km.copyOfRange(32, 48))
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, key, iv)
+        return runCatching { String(cipher.doFinal(ct), Charsets.UTF_8) }.getOrNull()
+    }
+
+    fun windowVar(js: String, name: String): String? =
+        Regex("window\\." + Regex.escape(name) + "=\"([^\"]*)\"").find(js)?.groupValues?.getOrNull(1)
 }
 
-/**
- * vidhide.org — the `/embed/<id>` page exposes a config endpoint through
- * `window.apx`. The upstream source call currently answers
- * `{"status":"fail","message":"Not found"}` for every id we probed, so this
- * extractor only surfaces the m3u8 when the API actually returns one.
- */
 class VidhideOrgExtractor : ExtractorApi() {
     override val name = "VidhideOrg"
     override val mainUrl = "https://vidhide.org"
@@ -299,119 +410,85 @@ class VidhideOrgExtractor : ExtractorApi() {
         } catch (_: Throwable) {
             return
         }
+
+        val inline = Regex("<script(?![^>]*src)[^>]*>([\\s\\S]*?)</script>")
+            .findAll(html)
+            .map { it.groupValues[1] }
+            .firstOrNull { it.contains("window.kaken") }
+        if (inline != null) {
+            try {
+                val js = VidhideCrypto.decodeScript(inline)
+                val kaken = VidhideCrypto.windowVar(js, "kaken")
+                val qsx = VidhideCrypto.windowVar(js, "qsx")
+                val ts = VidhideCrypto.windowVar(js, "__ts")
+                val nc = VidhideCrypto.windowVar(js, "__nc")
+                val sg = VidhideCrypto.windowVar(js, "__sg")
+                val apxRaw = VidhideCrypto.windowVar(js, "apx")
+                if (kaken != null && qsx != null && ts != null && nc != null && sg != null && apxRaw != null) {
+                    val apx = String(
+                        runCatching { android.util.Base64.decode(apxRaw, android.util.Base64.DEFAULT) }
+                            .getOrDefault(ByteArray(0)),
+                        Charsets.UTF_8,
+                    )
+                    if (apx.startsWith("http")) {
+                        val api = apx.replace("-config", "")
+                        val headers = baseHeaders + mapOf(
+                            "X-Ts" to ts,
+                            "X-Nc" to nc,
+                            "X-Sg" to sg,
+                            "Referer" to "$mainUrl/",
+                            "Origin" to mainUrl,
+                        )
+                        // Config request primes the session; sources come from the POST below.
+                        runCatching { app.get(apx + qsx, headers = headers) }
+
+                        val response = try {
+                            app.post(
+                                api,
+                                headers = headers + mapOf("Content-Type" to "text/plain"),
+                                requestBody = kaken.toRequestBody("text/plain".toMediaTypeOrNull()),
+                            )
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (response != null && response.code == 200) {
+                            val plain = VidhideCrypto.decryptBody(response.text, ts, nc)
+                            val json = plain?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            if (json != null && json.optString("status") != "fail") {
+                                val sources = json.optJSONArray("sources")
+                                if (sources != null) {
+                                    for (idx in 0 until sources.length()) {
+                                        val item = sources.optJSONObject(idx) ?: continue
+                                        val file = item.optString("file")
+                                            .takeIf { it.startsWith("http") } ?: continue
+                                        val isHls = item.optString("type").equals("hls", true) ||
+                                            file.contains(".m3u8")
+                                        emitLink(
+                                            source = name,
+                                            name = name,
+                                            url = file,
+                                            referer = "$mainUrl/",
+                                            quality = qualityFrom(
+                                                item.optString("label") + " " + item.optString("size"),
+                                            ),
+                                            headers = baseHeaders + mapOf("Referer" to "$mainUrl/"),
+                                            type = if (isHls) ExtractorLinkType.M3U8 else null,
+                                            callback = callback,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fall through to the direct m3u8 scan below.
+            }
+        }
+
         Regex("""https?://[^"']+?\.m3u8[^"']*""").find(html)?.value?.let { direct ->
             emitLink(name, name, direct, referer ?: mainUrl, Qualities.P720.value, baseHeaders, callback = callback)
         }
-    }
-}
-
-/**
- * vidhigh-stream.com / vidhigh-embed.com / vidhigh-player.com, plus the redirect fronts
- * (ryderjet.com, imaxstreams.com, morencius.com) used by Indomax21 player 2.
- *
- * `c` = AES-128-CBC(slug) with key/iv derived from the hostname; the tracking endpoint
- * answers 204 with the payload hex in the `x-tracking` header.
- */
-class VidhighExtractor : ExtractorApi() {
-    override val name = "Vidhigh"
-    override val mainUrl = "https://vidhigh-stream.com"
-    override val requiresReferer = true
-
-    private val keyChars = listOf("𝕊", "𝔼", "𝕮", "𝚁", "𝔼", "𝚃", "𝓚", "𝓔", "𝓨", "𝟙", "𝟚", "𝟛")
-    private val saltChars = listOf("🔐", "🗝️", "🔑", "🚪", "🛡️", "⚡")
-    private val hosts = listOf("vidhigh-stream.com", "vidhigh-embed.com", "vidhigh-player.com")
-
-    private fun keyHex(): String {
-        val base = keyChars.joinToString("") { it.codePointAt(0).toString(16) }
-        val day = (System.currentTimeMillis() / 86_400_000L).toString(16)
-        return (base + day).take(32).padEnd(32, '0')
-    }
-
-    private fun ivHex(host: String): String {
-        val base = saltChars.joinToString("") { it.codePointAt(0).toString(16) }
-        val hostHex = host.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
-        return (base + hostHex).take(32).padEnd(32, '0')
-    }
-
-    private fun aesCbc(encrypt: Boolean, hexKey: String, hexIv: String, input: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        val key = SecretKeySpec(hexToBytes(hexKey), "AES")
-        val iv = IvParameterSpec(hexToBytes(hexIv))
-        cipher.init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, key, iv)
-        return cipher.doFinal(input)
-    }
-
-    override suspend fun getUrl(
-        url: String,
-        referer: String?,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-    ) {
-        var finalUrl = url
-        val pageHost = runCatching { java.net.URL(url).host.lowercase() }.getOrNull() ?: return
-        if (hosts.none { pageHost.endsWith(it) }) {
-            // Redirect front: follow to the real player page.
-            val res = try {
-                app.get(url, headers = baseHeaders + mapOf("Referer" to (referer ?: url)), allowRedirects = true)
-            } catch (_: Throwable) {
-                return
-            }
-            finalUrl = res.url
-        }
-
-        val parsed = runCatching { java.net.URL(finalUrl) }.getOrNull() ?: return
-        val host = parsed.host.lowercase()
-        if (hosts.none { host.endsWith(it) }) {
-            loadExtractor(finalUrl, referer, subtitleCallback, callback)
-            return
-        }
-        val slug = parsed.path.trim('/').substringAfterLast('/')
-        if (slug.isBlank()) return
-
-        val key = keyHex()
-        val iv = ivHex(host)
-        val c = try {
-            aesCbc(true, key, iv, slug.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        } catch (_: Throwable) {
-            return
-        }
-
-        val origin = "https://$host"
-        val res = try {
-            app.get(
-                "$origin/api/stream/tracking?c=$c&transport=body",
-                headers = baseHeaders + mapOf(
-                    "Referer" to "$origin/",
-                    "Accept" to "application/json, text/plain, */*",
-                ),
-            )
-        } catch (_: Throwable) {
-            return
-        }
-
-        val trackingHex = res.headers["x-tracking"]?.takeIf { it.isNotBlank() }
-            ?: runCatching {
-                if (res.code == 200) JSONObject(res.text).optString("tracking") else null
-            }.getOrNull()
-            ?: return
-
-        val plain = try {
-            String(aesCbc(false, key, iv, hexToBytes(trackingHex)), Charsets.UTF_8)
-        } catch (_: Throwable) {
-            return
-        }
-        val stream = runCatching { JSONObject(plain).optJSONObject("stream") }.getOrNull() ?: return
-        val hls = stream.optString("hls").takeIf { it.startsWith("http") } ?: return
-
-        emitLink(
-            source = name,
-            name = name,
-            url = hls,
-            referer = "$origin/",
-            quality = Qualities.P1080.value,
-            headers = baseHeaders + mapOf("Referer" to "$origin/", "Origin" to origin),
-            type = ExtractorLinkType.M3U8,
-            callback = callback,
-        )
     }
 }

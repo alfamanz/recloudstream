@@ -83,7 +83,7 @@ fun searchQualityFrom(text: String?): SearchQuality? {
 /** Strip Indonesian "Nonton Film ... Sub Indo" boilerplate from a title. */
 fun stripBoilerplate(raw: String?): String {
     var title = cleanText(raw)
-    title = title.replace(Regex("^Nonton\\s+(Film\\s+)?(Semi\\s+)?", RegexOption.IGNORE_CASE), "")
+    title = title.replace(Regex("^Nonton\\s+(Film\\s+)?(Semi\\s+)?(Serial\\s+|Series\\s+)?", RegexOption.IGNORE_CASE), "")
     title = title.replace(Regex("\\s*\\((\\d{4})\\)\\s*Sub\\s*Indo.*$", RegexOption.IGNORE_CASE), " ($1)")
     title = title.replace(Regex("\\s+Sub\\s*Indo.*$", RegexOption.IGNORE_CASE), "")
     title = title.replace(Regex("\\s*\\(\\d{4}\\)\\s*$"), "")

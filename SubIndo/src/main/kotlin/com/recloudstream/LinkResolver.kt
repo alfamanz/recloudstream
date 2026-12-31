@@ -51,14 +51,6 @@ suspend fun resolveEmbed(
             host.endsWith("vidhide.org") ->
                 VidhideOrgExtractor().getUrl(url, referer, subtitleCallback, collector)
 
-            host.endsWith("embedpyrox.xyz") ->
-                EmbedpyroxExtractor().getUrl(url, referer, subtitleCallback, collector)
-
-            host.endsWith("vidhigh-stream.com") || host.endsWith("vidhigh-embed.com") ||
-                host.endsWith("vidhigh-player.com") || host.endsWith("ryderjet.com") ||
-                host.endsWith("imaxstreams.com") || host.endsWith("morencius.com") ->
-                VidhighExtractor().getUrl(url, referer, subtitleCallback, collector)
-
             else -> {
                 if (loadExtractor(url, referer, subtitleCallback, collector)) return true
                 // Fall back to digging for a nested iframe on the page.

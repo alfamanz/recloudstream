@@ -1,6 +1,6 @@
 # Recloudstream — SubIndo
 
-Extension CloudStream 3 (v4.9.x) berisi 7 provider film & series Sub Indo.
+Extension CloudStream 3 (v4.9.x) berisi 5 provider film & series Sub Indo.
 
 ## Provider
 
@@ -9,9 +9,7 @@ Extension CloudStream 3 (v4.9.x) berisi 7 provider film & series Sub Indo.
 | Layarkaca21 | `https://layarkaca21.pro` |
 | CGVINDO | `http://178.62.62.73` |
 | BioskopKeren | `https://bioskopkeren.top` |
-| iQ.com | `https://www.iq.com` |
 | Dutamovie21 | `https://dutamovie21.stream` |
-| Indomax21 | `https://akses19.indomax21.xyz` |
 | Pusatfilm21 | `https://new3.pusatfilm21info.com` |
 
 Extractor bawaan: Putarin, Kotakajaib, AbyssPlayer/Superplayer, Vidhide.org.
@@ -39,7 +37,7 @@ Hasil:
 - `SubIndo/build/SubIndo.cs3` — paket plugin
 - `build/plugins.json` — manifest repo
 
-Build otomatis juga jalan di GitHub Actions setiap push ke `master`; hasilnya didorong ke branch `builds`.
+Build otomatis juga jalan di GitHub Actions setiap push ke `main`; hasilnya didorong ke branch `builds`.
 
 ## Struktur
 
@@ -47,16 +45,15 @@ Build otomatis juga jalan di GitHub Actions setiap push ke `master`; hasilnya di
 SubIndo/src/main/kotlin/com/recloudstream/
   SubIndoPlugin.kt        @CloudstreamPlugin, daftar provider + extractor
   Providers.kt            Layarkaca21, CGVINDO, BioskopKeren
-  MuviproProvider.kt      Dutamovie21, Indomax21 (satu adapter)
+  MuviproProvider.kt      Dutamovie21 (tema muvipro)
   Pusatfilm21Provider.kt  Next.js App Router + RSC flight
-  IqcomProvider.kt        pcw-api.iq.com
-  Extractors.kt           Putarin, Kotakajaib, AbyssPlayer, Vidhide
+  Extractors.kt           Putarin, Kotakajaib, AbyssPlayer/Superplayer, Vidhide
+  AbyssCrypto.kt          dekripsi lokal `const datas` (AES-CTR) superplayer
   LinkResolver.kt         embed -> tautan playable
   Utils.kt                helper parsing/HTTP/crypto
 ```
 
 ## Catatan
 
-- iQ.com: banyak judul dibatasi DRM (Widevine), jadi embed diteruskan apa adanya dan mungkin tidak bisa diputar.
 - Vidhide.org kadang membalas "Not found" untuk sumber tertentu.
 - Streamtape dan Vikingfile dilewati (mati / butuh proof-of-work Cap).
