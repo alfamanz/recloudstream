@@ -1,0 +1,24 @@
+[
+    {
+        "iconUrl": "https://raw.githubusercontent.com/alfamanz/recloudstream/main/SubIndo/icon.png",
+        "fileHash": "sha256-b8ec5f4bac4292c05d68497190c503cd4bc54737db181287f62c921b565e1f42",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/alfamanz/recloudstream",
+        "fileSize": 82594,
+        "status": 1,
+        "language": "id",
+        "authors": [
+            "alfamanz"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 6,
+        "internalName": "SubIndo",
+        "description": "Provider film & series Sub Indo: Layarkaca21, CGVINDO, BioskopKeren, Dutamovie21, Pusatfilm21",
+        "url": "https://raw.githubusercontent.com/alfamanz/recloudstream/builds/SubIndo.cs3",
+        "name": "SubIndo"
+    }
+]
