@@ -22,7 +22,7 @@ Extractor bawaan: Putarin, Kotakajaib, AbyssPlayer/Superplayer, Vidhide.org.
 2. **Add repository**, isi:
 
 ```
-https://raw.githubusercontent.com/alfamanz/recloudstream/builds/plugins.json
+https://raw.githubusercontent.com/alfamanz/recloudstream/main/repository.json
 ```
 
 3. Simpan, lalu install plugin **SubIndo** dari daftar.
